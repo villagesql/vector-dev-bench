@@ -42,6 +42,30 @@ own thing. They share the same `--profile`/`--metric`/`--dim`/`--n`/`--M`/
 | `turbovec`        | PostgreSQL + pg_turbovec, flat | psql | `'[...]'::turbovec.vector` | `CREATE INDEX ... USING turbovec ... WITH (lists = 0)` |
 | `turbovec_ivf`    | PostgreSQL + pg_turbovec, IVF  | psql | `'[...]'::turbovec.vector` | `CREATE INDEX ... USING turbovec ... WITH (lists = N)` |
 | `myvector`        | MySQL 8.4+ + MyVector component, HNSW | mysql | `myvector_construct('[...]')` | `MYVECTOR` column COMMENT + `CALL MYVECTOR_INDEX_BUILD` after the load |
+| `vsql_cube`       | VillageSQL `cube` + R-tree (vsql-cube) | mysql | `'(x1,...,xd)'` | `CREATE INDEX ... USING EXTENDED(vsql_cube.rtree)` |
+| `pg_cube`         | PostgreSQL `cube` + GiST  | psql   | `'(x1,...,xd)'::cube` | `CREATE INDEX ... USING gist` |
+| `mysql_spatial`   | MySQL-family built-in SPATIAL index, 2D | mysql | `POINT(x, y)` | `CREATE SPATIAL INDEX` |
+| `mysql_spatial_window` | the same, KNN within an index window | mysql | `POINT(x, y)` | `CREATE SPATIAL INDEX` |
+
+The two cube profiles are exact KNN indexes, not ANN: recall must be 1.0 at
+every setting, so the recall threshold is a correctness check, and there is
+no `--ef-search`. They support the `l2`, `l1` and `linf` (Chebyshev) metrics,
+and dimensions up to 100. Start VillageSQL with `EXTENSIONS=vsql_cube` (a
+vsql-cube build with `-DVSQL_CUBE_RTREE=ON` staged in `veb_output_directory/`)
+and PostgreSQL with `PG_EXTENSION=cube`. The R-tree cannot be built over
+existing rows, so `vsql_cube` runs with `--index-mode incremental` only.
+R-trees are meant for low dimensions; a `--dim` sweep (2, 4, 8, 16, 32) shows
+where the index stops paying off.
+
+The SPATIAL profiles run on any mysql-family server (VillageSQL, MySQL,
+MariaDB) with no extension, on 2D points (`--dim 2`, `l2`). The SPATIAL index
+serves window predicates rather than `ORDER BY ST_Distance(...) LIMIT k`, so
+`mysql_spatial` runs the plain KNN query as the other engines do, and
+`mysql_spatial_window` runs the common workaround: `MBRWithin(v,
+ST_Buffer(q, r))` to read an index window, then order by distance. Its `r` is
+`--ef-search / 1000`; the result is exact only if the window holds the `k`
+nearest points, so sweep it (`--ef-search-sweep 50,100,200,400`) and read
+recall and QPS together.
 
 > **Client note (fairness).** The `client` column names the SQL *dialect*, not the
 > transport. `vsql_vector`, `mariadb`, `google`, and `myvector` all speak the MySQL protocol and
