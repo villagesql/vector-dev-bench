@@ -876,7 +876,7 @@ def run_sql(client_bin, socket, sql, want_rows=False):
 
 
 def vec_lit(v):
-    return "[" + ",".join(f"{x:.6g}" for x in v) + "]"
+    return "[" + ",".join(f"{x:.9g}" for x in v) + "]"
 
 
 def make_lit(vec_literal, vec_encode, dim):
