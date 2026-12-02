@@ -12,6 +12,10 @@ Engine "profiles" (SQL surfaces) are built in:
   vsql_vector : VillageSQL SVECTOR + HNSW (recall < 1.0 = ANN quality signal).
   mariadb     : MariaDB MHNSW (VECTOR INDEX).
   pgvector    : PostgreSQL + pgvector HNSW.
+  vsql_cube   : VillageSQL cube + R-tree (exact; recall must be 1.0).
+  pg_cube     : PostgreSQL cube + GiST (exact; recall must be 1.0).
+  mysql_spatial, mysql_spatial_window : the built-in InnoDB SPATIAL index on
+                2D points (see the profiles).
 
 Each engine is started by its start_*.sh on a scratch unix socket; the harness
 talks to that socket via the engine's CLI client.
@@ -57,7 +61,7 @@ DEFAULT_MYSQL = default_mysql()
 
 # Per-engine SQL surface. {dim} etc. filled at runtime.
 # Each profile declares the engine's SQL surface. `metrics` maps a metric key
-# (l2/cosine/ip/l1) to that engine's SQL for it:
+# (l2/cosine/ip/l1/linf) to that engine's SQL for it:
 #   idx_modifier : column modifier in the index DDL (or "" if metric is implicit)
 #   dist_fn      : the ORDER BY distance expression (uses {qlit} = query literal)
 # The SAME metric must drive the index build, the query, AND the numpy ground
@@ -324,6 +328,88 @@ PROFILES = {
             "cosine": {"idx_modifier": "", "dist_fn": "myvector_distance(v, {qlit}, 'Cosine')"},
         },
     },
+    # vsql-cube (VillageSQL): the cube type (points and boxes of up to 100
+    # dimensions) with its R-tree index (vsql-cube built with
+    # -DVSQL_CUBE_RTREE=ON; start_server.sh with EXTENSIONS=vsql_cube). The
+    # R-tree is EXACT, so recall must be 1.0 and there is no query-time search
+    # breadth (no ef_param). Points are written as '(x1,...,xd)'; the type
+    # converts a string literal implicitly. The metric is chosen by the index's
+    # profile (idx_modifier) and the ORDER BY function together. The index
+    # cannot be built over existing rows, so it is incremental only.
+    "vsql_cube": {
+        "extension": "vsql_cube",
+        "coltype": "`cube`({dim})",
+        "max_dim": 100,
+        "vec_encode": "cube",
+        "vec_literal": "'{lit}'",
+        "index_mode": "incremental",
+        "index_ddl": ("CREATE INDEX idx_v ON t (v {idx_modifier}) "
+                      "USING EXTENDED(vsql_cube.rtree)"),
+        "metrics": {
+            "l2":   {"idx_modifier": "cube_rtree_l2",   "dist_fn": "cube_distance(v, {qlit})"},
+            "l1":   {"idx_modifier": "cube_rtree_l1",   "dist_fn": "cube_taxicab_distance(v, {qlit})"},
+            "linf": {"idx_modifier": "cube_rtree_linf", "dist_fn": "cube_chebyshev_distance(v, {qlit})"},
+        },
+    },
+    # PostgreSQL cube + GiST, the reference for vsql_cube (started by
+    # start_postgres.sh with PG_EXTENSION=cube). The default GiST operator
+    # class serves KNN ORDER BY for all three distance operators: <-> L2,
+    # <#> taxicab, <=> Chebyshev. Exact, like the R-tree.
+    "pg_cube": {
+        "client": "psql",
+        "extension": None,
+        "coltype": "cube",
+        "max_dim": 100,
+        "vec_encode": "cube",
+        "vec_literal": "'{lit}'::cube",
+        "index_ddl": "CREATE INDEX ON t USING gist (v)",
+        "metrics": {
+            "l2":   {"idx_modifier": "", "dist_fn": "v <-> {qlit}"},
+            "l1":   {"idx_modifier": "", "dist_fn": "v <#> {qlit}"},
+            "linf": {"idx_modifier": "", "dist_fn": "v <=> {qlit}"},
+        },
+    },
+    # The built-in InnoDB SPATIAL index (an R-tree) on 2D points, on the same
+    # mysql-family server as the other profiles, no extension. Points are
+    # POINT(x, y) in SRID 0 (Cartesian, so ST_Distance is the L2 distance);
+    # the column needs the SRID attribute for the optimizer to use the index.
+    # The SPATIAL index serves window predicates (MBRContains, MBRWithin, ...),
+    # not ORDER BY ST_Distance(...) LIMIT k, so there are two profiles:
+    #   mysql_spatial         the plain KNN query, as written for the other
+    #                         engines; EXPLAIN shows how it is executed.
+    #   mysql_spatial_window  the usual workaround: restrict to the points
+    #                         whose MBR is within the query point's buffer of
+    #                         radius ef/1000 (an index window), then order by
+    #                         distance. Exact only if the window holds the k
+    #                         nearest, so recall shows a radius that is too
+    #                         small; sweep it with --ef-search-sweep.
+    "mysql_spatial": {
+        "extension": None,
+        "coltype": "POINT SRID 0",
+        "dims": [2],
+        "vec_encode": "point",
+        "vec_literal": "POINT({lit})",
+        "index_ddl": "CREATE SPATIAL INDEX idx_v ON t (v)",
+        "metrics": {
+            "l2": {"idx_modifier": "", "dist_fn": "ST_Distance(v, {qlit})"},
+        },
+    },
+    "mysql_spatial_window": {
+        "extension": None,
+        "coltype": "POINT SRID 0",
+        "dims": [2],
+        "vec_encode": "point",
+        "vec_literal": "POINT({lit})",
+        "ef_param": {"style": "inline"},
+        "index_ddl": "CREATE SPATIAL INDEX idx_v ON t (v)",
+        "query_sql": ("SELECT id FROM t "
+                      "WHERE MBRWithin(v, ST_Buffer({qlit}, {ef} / 1000)) "
+                      "ORDER BY ST_Distance(v, {qlit}) LIMIT {k}"),
+        "metrics": {
+            # dist_fn is the --no-index fallback; the indexed path is query_sql.
+            "l2": {"idx_modifier": "", "dist_fn": "ST_Distance(v, {qlit})"},
+        },
+    },
 }
 
 
@@ -332,6 +418,7 @@ PROFILES = {
 # product, "nearest" = largest dot product, so we negate.
 def _l2(data, q):     return np.linalg.norm(data - q, axis=1)
 def _l1(data, q):     return np.sum(np.abs(data - q), axis=1)
+def _linf(data, q):   return np.max(np.abs(data - q), axis=1)
 def _cosine(data, q):
     dn = data / (np.linalg.norm(data, axis=1, keepdims=True) + 1e-12)
     qn = q / (np.linalg.norm(q) + 1e-12)
@@ -343,7 +430,8 @@ def _cosine(data, q):
 # DESCENDING to match (see the "ip" profile's order="DESC").
 def _ip(data, q):     return -(data @ q)
 
-GROUND_TRUTH = {"l2": _l2, "l1": _l1, "cosine": _cosine, "ip": _ip}
+GROUND_TRUTH = {"l2": _l2, "l1": _l1, "linf": _linf, "cosine": _cosine,
+                "ip": _ip}
 
 
 # Standard ann-benchmarks datasets: real vectors with PRECOMPUTED ground truth,
@@ -623,6 +711,15 @@ def make_lit(vec_literal, vec_encode, dim):
             a = np.asarray(v, "<f4")
             header = (0x8000 | a.size).to_bytes(2, "big")
             return (header + a.tobytes()).hex()
+    elif vec_encode == "point":
+        # POINT(x, y) arguments.
+        def _lit_slot(v):
+            return ", ".join(f"{x:.9g}" for x in v)
+    elif vec_encode == "cube":
+        # A cube point, '(x1,...,xd)'. Nine significant digits keep every
+        # float32 exact, so the stored point is the one the ground truth uses.
+        def _lit_slot(v):
+            return "(" + ",".join(f"{x:.9g}" for x in v) + ")"
     else:
         _lit_slot = vec_lit
 
@@ -816,6 +913,17 @@ def build_index(args, prof, metric):
         data = rng.standard_normal((args.n, args.dim)).astype(np.float32)
         queries = rng.standard_normal((args.queries, args.dim)).astype(np.float32)
 
+    # Profiles whose type limits the dimension (2D points, cube's 100).
+    if "dims" in prof and args.dim not in prof["dims"]:
+        print(f"ERROR: profile '{args.profile}' supports --dim "
+              f"{', '.join(map(str, prof['dims']))} only, got {args.dim}.",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if "max_dim" in prof and args.dim > prof["max_dim"]:
+        print(f"ERROR: profile '{args.profile}' supports up to "
+              f"{prof['max_dim']} dimensions, got {args.dim}.", file=sys.stderr)
+        raise SystemExit(2)
+
     # VARCHAR control sizes its column to hold a dim-d vector's '[...]' text:
     # up to ~ (max-int-chars + comma) per element, plus brackets. Generous cap.
     varchar_len = max(64, args.dim * 12 + 4)
@@ -885,6 +993,11 @@ def build_index(args, prof, metric):
             raise SystemExit(2)
         post_index = prof["build_sql"].format(**tmpl_kw)
     elif args.index_mode == "post" and not args.no_index:
+        if prof.get("index_mode") == "incremental":
+            print(f"ERROR: profile '{args.profile}' cannot build its index over "
+                  f"existing rows, so it needs --index-mode incremental.",
+                  file=sys.stderr)
+            raise SystemExit(2)
         if "index_ddl" not in prof:
             print(f"ERROR: --index-mode post needs a profile with a separate "
                   f"index_ddl; '{args.profile}' builds the index inline in "

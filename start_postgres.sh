@@ -6,7 +6,7 @@
 # Mirrors start_server.sh / start_mariadb.sh: fresh datadir each run, unix
 # socket only, prints the socket DIR on success (psql connects via -h <dir>).
 #
-#   PG_EXTENSION  vector (default; pgvector) | pg_turbovec
+#   PG_EXTENSION  vector (default; pgvector) | pg_turbovec | cube
 #     pg_turbovec is also added to shared_preload_libraries: its turbovec.*
 #     GUCs only exist when the library is preloaded, and without them a
 #     `SET turbovec.probes = ...` is accepted and silently does nothing.
@@ -22,7 +22,8 @@ PG_EXTENSION="${PG_EXTENSION:-vector}"
 case "$PG_EXTENSION" in
   vector)      PRELOAD="" ;;
   pg_turbovec) PRELOAD="-c shared_preload_libraries=pg_turbovec" ;;
-  *) echo "ERROR: unknown PG_EXTENSION=$PG_EXTENSION (vector | pg_turbovec)" >&2; exit 1 ;;
+  cube)        PRELOAD="" ;;
+  *) echo "ERROR: unknown PG_EXTENSION=$PG_EXTENSION (vector | pg_turbovec | cube)" >&2; exit 1 ;;
 esac
 
 INITDB="$PGBIN/initdb"; PGCTL="$PGBIN/pg_ctl"; PSQL="$PGBIN/psql"; CREATEDB="$PGBIN/createdb"
