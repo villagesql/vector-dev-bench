@@ -23,11 +23,14 @@ def main():
     ap.add_argument("--profile", choices=core.PROFILES, default="vsql_vector")
     ap.add_argument("--metric", choices=list(core.GROUND_TRUTH), default="l2",
                     help="distance metric; must be supported by the profile")
-    ap.add_argument("--dataset", choices=list(core.ANN_DATASETS), default=None,
-                    help="use a real ann-benchmarks dataset (HDF5, precomputed "
-                         "ground truth) instead of synthetic random vectors. "
-                         "Sets dim + metric from the data; --n/--queries then cap "
-                         "how much of it to use (0/unset = all).")
+    ap.add_argument("--dataset", choices=core.ALL_DATASETS, default=None,
+                    help="use a real dataset instead of synthetic random "
+                         "vectors: an ann-benchmarks HDF5 (precomputed ground "
+                         "truth; sets dim + metric; --n/--queries cap how much of "
+                         "it to use, 0/unset = all), or a low-dimensional set "
+                         "(geonames-cities500, osm-buildings-sf, "
+                         "corel-colormoments: sets dim; --queries rows, default "
+                         "1000, are held out as queries; --n caps the rest).")
     ap.add_argument("--dim", type=int, default=16)
     ap.add_argument("--n", type=int, default=None,
                     help="rows in the table (synthetic default 2000; with "
@@ -152,13 +155,13 @@ def main():
     data = r.data
     queries = r.queries
     dataset_truth = r.dataset_truth
-    lit = r.lit
+    qlit_of = r.qlit
     build_s = r.build_s
     split = r.split
 
     # truth_fn follows a dataset metric override (args.metric may have changed
     # inside build_index for a --dataset run) -- same metric drives numpy truth.
-    truth_fn = core.GROUND_TRUTH[args.metric]
+    truth_fn = core.truth_function(args)
 
     if args.build_only:
         # Insert/build done. Report build time + actual row count and STOP -- no
@@ -236,7 +239,7 @@ def main():
         # sees a non-@@Q digit row per query, which is fine.
         if args.dry_run:
             return "SELECT 1;"
-        qlit = lit(queries[qi])
+        qlit = qlit_of(queries[qi])
         efv = ef if ef is not None else args.ef_search
         # Engines whose ANN search is not a plain `ORDER BY <dist>` (e.g. MyVector
         # gates the index via a WHERE function and orders by a row-distance helper)

@@ -94,6 +94,24 @@ that rigour for a fast iteration loop:
   reflect real-embedding recall. Pass `--dataset NAME` to run a standard
   ann-benchmarks dataset (e.g. `fashion-mnist-784-euclidean`) with its
   precomputed ground truth instead; that path uses real embeddings.
+- **Real low-dimensional datasets** for the exact tree profiles (`vsql_cube`,
+  `pg_cube`, the SPATIAL profiles) and the vector ones. `recall_bench` and
+  `build_bench` hold out `--queries` rows (default 1000, seeded shuffle) as
+  queries and load the rest (`--n` caps it); ground truth is computed in numpy.
+  Each is downloaded once to `.datasets/`:
+
+  | `--dataset` | rows | dim | what |
+  |---|---|---|---|
+  | `geonames-cities500` | 237,587 points | 2 | GeoNames places with population 500 or more, (longitude, latitude) in degrees (CC BY 4.0) |
+  | `osm-buildings-sf` | 161,138 boxes | 2 | OpenStreetMap buildings in San Francisco, bounding boxes in degrees, from UCR-STAR's OSM2015/buildings (ODbL) |
+  | `corel-colormoments` | 68,040 points | 9 | colour moments of Corel images (UCI Corel Image Features) |
+
+  Distances are Euclidean on the coordinates as given (degrees for the
+  geographic sets, not metres). Building rows are boxes, and the queries are
+  the centres of held-out buildings; only `vsql_cube`, `pg_cube` and the SPATIAL
+  profiles store boxes (as cube boxes or rectangular polygons), and the
+  distance is from the query point to the box. For `mysql_spatial_window` the
+  window radius `ef/1000` is in the data's units.
 - **Client overhead is in the numbers.** QPS/latency go through a Python client
   (pymysql), so absolute latency includes client + round-trip overhead (~20µs
   transport floor — see `recall_bench.py --dry-run`). Use for *relative*
@@ -289,7 +307,8 @@ Shared (all three CLIs):
 - `--metric`   l2 | cosine | l1 | ip   (must be supported by the profile; `google`
   takes l2, cosine, and ip; `myvector` takes l2 and cosine)
 - `--dim --n -k`   dataset shape;  `--dataset NAME`  real ann-benchmarks dataset
-  (precomputed ground truth; sets dim + metric)
+  (precomputed ground truth; sets dim + metric) or real low-dimensional dataset
+  (sets dim; see above)
 - `--M --ef-construction`    HNSW build params (MariaDB ignores ef_construction —
   hardcoded to 10 upstream)
 - `--lists N`    IVF cell count for `turbovec_ivf` (default `round(sqrt(n))`;

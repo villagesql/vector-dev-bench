@@ -345,6 +345,8 @@ PROFILES = {
         "index_mode": "incremental",
         "index_ddl": ("CREATE INDEX idx_v ON t (v {idx_modifier}) "
                       "USING EXTENDED(vsql_cube.rtree)"),
+        # Box datasets: rows stored as cube boxes.
+        "box": {"vec_encode": "cube_box"},
         "metrics": {
             "l2":   {"idx_modifier": "cube_rtree_l2",   "dist_fn": "cube_distance(v, {qlit})"},
             "l1":   {"idx_modifier": "cube_rtree_l1",   "dist_fn": "cube_taxicab_distance(v, {qlit})"},
@@ -363,6 +365,7 @@ PROFILES = {
         "vec_encode": "cube",
         "vec_literal": "'{lit}'::cube",
         "index_ddl": "CREATE INDEX ON t USING gist (v)",
+        "box": {"vec_encode": "cube_box"},
         "metrics": {
             "l2":   {"idx_modifier": "", "dist_fn": "v <-> {qlit}"},
             "l1":   {"idx_modifier": "", "dist_fn": "v <#> {qlit}"},
@@ -383,6 +386,9 @@ PROFILES = {
     #                         distance. Exact only if the window holds the k
     #                         nearest, so recall shows a radius that is too
     #                         small; sweep it with --ef-search-sweep.
+    # Box datasets store each row as a rectangular POLYGON; the window profile
+    # then takes the boxes that intersect the buffer, since a box near the
+    # query can reach outside it.
     "mysql_spatial": {
         "extension": None,
         "coltype": "POINT SRID 0",
@@ -390,6 +396,11 @@ PROFILES = {
         "vec_encode": "point",
         "vec_literal": "POINT({lit})",
         "index_ddl": "CREATE SPATIAL INDEX idx_v ON t (v)",
+        "box": {
+            "coltype": "POLYGON SRID 0",
+            "vec_encode": "polygon",
+            "vec_literal": "ST_GeomFromText('POLYGON(({lit}))', 0)",
+        },
         "metrics": {
             "l2": {"idx_modifier": "", "dist_fn": "ST_Distance(v, {qlit})"},
         },
@@ -405,6 +416,14 @@ PROFILES = {
         "query_sql": ("SELECT id FROM t "
                       "WHERE MBRWithin(v, ST_Buffer({qlit}, {ef} / 1000)) "
                       "ORDER BY ST_Distance(v, {qlit}) LIMIT {k}"),
+        "box": {
+            "coltype": "POLYGON SRID 0",
+            "vec_encode": "polygon",
+            "vec_literal": "ST_GeomFromText('POLYGON(({lit}))', 0)",
+            "query_sql": ("SELECT id FROM t "
+                          "WHERE MBRIntersects(v, ST_Buffer({qlit}, {ef} / 1000)) "
+                          "ORDER BY ST_Distance(v, {qlit}) LIMIT {k}"),
+        },
         "metrics": {
             # dist_fn is the --no-index fallback; the indexed path is query_sql.
             "l2": {"idx_modifier": "", "dist_fn": "ST_Distance(v, {qlit})"},
@@ -486,6 +505,164 @@ def load_ann_dataset(name):
     native_metric = {"euclidean": "l2", "angular": "cosine"}.get(
         str(native_metric), str(native_metric))
     return train, test, neighbors, distances, native_metric
+
+
+def _download(url, path):
+    """Download url to path once (cached), through a .part file."""
+    if os.path.exists(path):
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    print(f"downloading {url} -> {path} ...", file=sys.stderr)
+    import urllib.request
+    tmp = path + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req) as r, open(tmp, "wb") as out:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+    os.rename(tmp, path)
+    return path
+
+
+def _read_geonames(path):
+    # Tab-separated, no header: geonameid, name, asciiname, alternatenames,
+    # latitude, longitude, ... Rows are (longitude, latitude).
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        name = next(n for n in z.namelist() if n.endswith(".txt"))
+        rows = []
+        with z.open(name) as f:
+            for line in f:
+                cols = line.decode("utf-8").split("\t")
+                rows.append((float(cols[5]), float(cols[4])))
+    return np.array(rows, dtype=np.float64)
+
+
+def _read_corel(path):
+    # One image per line: its id, then the 9 colour moments.
+    import gzip
+    with gzip.open(path, "rt") as f:
+        rows = [[float(x) for x in line.split()[1:]] for line in f if line.strip()]
+    return np.array(rows, dtype=np.float64)
+
+
+def _read_ucr_star_boxes(path):
+    # UCR-STAR CSV export: a header, then one feature per line, its geometry as
+    # WKT in the first tab-separated field. Each row is the feature's bounding
+    # box (min x, min y, max x, max y). Boxes with no width or height are
+    # dropped: the SPATIAL profiles store them as polygons, which need an area.
+    import gzip
+    import re
+    num = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+    rows = []
+    with gzip.open(path, "rt") as f:
+        next(f)
+        for line in f:
+            v = np.array(num.findall(line.split("\t", 1)[0]), dtype=np.float64)
+            if len(v) < 4 or len(v) % 2:
+                continue
+            x, y = v[0::2], v[1::2]
+            box = (x.min(), y.min(), x.max(), y.max())
+            if box[2] > box[0] and box[3] > box[1]:
+                rows.append(box)
+    return np.array(rows, dtype=np.float64)
+
+
+# Real low-dimensional datasets, for the exact tree profiles (cube, SPATIAL)
+# as well as the vector ones. They come without precomputed neighbours: the
+# harness holds out --queries rows as queries and computes the ground truth in
+# numpy. Each is downloaded once to DATASET_DIR and parsed to a cached .npy.
+#   kind     "points": rows are points; "boxes": rows are boxes, lower
+#            corner then upper corner, and queries are the centres of the
+#            held-out boxes. Boxes need a profile with a "box" entry.
+#   origin   subtracted from every coordinate, so local coordinates keep their
+#            precision as float32. Distances are unchanged.
+REAL_DATASETS = {
+    # GeoNames places with a population of at least 500 (CC BY 4.0), as
+    # (longitude, latitude) in degrees: clustered around towns and cities.
+    "geonames-cities500": {
+        "url": "https://download.geonames.org/export/dump/cities500.zip",
+        "file": "cities500.zip", "read": _read_geonames, "kind": "points",
+        "origin": None,
+    },
+    # OpenStreetMap buildings in San Francisco (ODbL), from the UCR-STAR
+    # OSM2015/buildings set, as bounding boxes in degrees.
+    "osm-buildings-sf": {
+        "url": ("https://star.cs.ucr.edu/datasets/OSM2015/buildings/"
+                "features.csv.gz?mbr=-122.52,37.70,-122.35,37.83"),
+        "file": "buildings-sf.csv.gz", "read": _read_ucr_star_boxes,
+        "kind": "boxes", "origin": (-122.435, 37.765),
+    },
+    # Colour moments of 68,040 Corel images, 9 dimensions (UCI Corel Image
+    # Features).
+    "corel-colormoments": {
+        "url": ("https://archive.ics.uci.edu/ml/machine-learning-databases/"
+                "CorelFeatures-mld/ColorMoments.asc.gz"),
+        "file": "ColorMoments.asc.gz", "read": _read_corel, "kind": "points",
+        "origin": None,
+    },
+}
+
+ALL_DATASETS = list(ANN_DATASETS) + list(REAL_DATASETS)
+
+
+def is_box_dataset(name):
+    return name in REAL_DATASETS and REAL_DATASETS[name]["kind"] == "boxes"
+
+
+def load_real_dataset(name, n, q, seed):
+    """Load a REAL_DATASETS entry. Rows are shuffled with seed; the first q
+    become the queries and the next n (all the rest if n is 0/None) the data.
+    Returns (data f32[n, D] or, for boxes, f32[n, 2D]; queries f32[q, D];
+    D)."""
+    spec = REAL_DATASETS[name]
+    base = os.path.join(DATASET_DIR, name)
+    cache = os.path.join(base, "rows.npy")
+    if os.path.exists(cache):
+        rows = np.load(cache)
+    else:
+        raw = _download(spec["url"], os.path.join(base, spec["file"]))
+        rows = spec["read"](raw)
+        if spec["origin"] is not None:
+            origin = np.array(spec["origin"], dtype=np.float64)
+            rows = rows - np.tile(origin, rows.shape[1] // len(origin))
+        np.save(cache, rows)
+    boxes = spec["kind"] == "boxes"
+    dim = rows.shape[1] // 2 if boxes else rows.shape[1]
+    if q >= rows.shape[0]:
+        raise SystemExit(f"--queries {q} leaves no rows of {name} "
+                         f"({rows.shape[0]} rows) to load.")
+    order = np.random.default_rng(seed).permutation(rows.shape[0])
+    rows = rows[order].astype(np.float32)
+    held = rows[:q]
+    queries = (held[:, :dim] + held[:, dim:]) / 2 if boxes else held
+    rest = rows[q:]
+    data = rest[:n] if n and n > 0 else rest
+    return data, np.ascontiguousarray(queries), dim
+
+
+def _box_truth(metric):
+    """Ground truth for box rows: the distance from the query point to each
+    box, 0 inside it, which is what cube_distance(), the cube operators and
+    ST_Distance() return for a box and a point."""
+    def f(boxes, q):
+        d = boxes.shape[1] // 2
+        gap = np.maximum(np.maximum(boxes[:, :d] - q, q - boxes[:, d:]), 0.0)
+        if metric == "l1":
+            return gap.sum(axis=1)
+        if metric == "linf":
+            return gap.max(axis=1)
+        return np.sqrt((gap * gap).sum(axis=1))
+    return f
+
+
+def truth_function(args):
+    """The numpy ground-truth function for this run's metric and data."""
+    if is_box_dataset(getattr(args, "dataset", None)):
+        return _box_truth(args.metric)
+    return GROUND_TRUTH[args.metric]
 
 
 # Client kind for the active profile: "mysql" (mysql/mariadb CLI) or "psql"
@@ -720,6 +897,17 @@ def make_lit(vec_literal, vec_encode, dim):
         # float32 exact, so the stored point is the one the ground truth uses.
         def _lit_slot(v):
             return "(" + ",".join(f"{x:.9g}" for x in v) + ")"
+    elif vec_encode == "cube_box":
+        # A cube box from a row of lower then upper corner: '(lo...),(hi...)'.
+        def _lit_slot(v):
+            return ("(" + ",".join(f"{x:.9g}" for x in v[:dim]) + "),(" +
+                    ",".join(f"{x:.9g}" for x in v[dim:]) + ")")
+    elif vec_encode == "polygon":
+        # A 2D box (x1, y1, x2, y2) as the WKT ring of a polygon.
+        def _lit_slot(v):
+            x1, y1, x2, y2 = (f"{x:.9g}" for x in v)
+            return (f"{x1} {y1}, {x2} {y1}, {x2} {y2}, {x1} {y2}, "
+                    f"{x1} {y1}")
     else:
         _lit_slot = vec_lit
 
@@ -823,11 +1011,13 @@ class BuildResult:
     literal), timing, the 'post'-mode insert/index split, post_index, and the
     (possibly dataset-overridden) metric dict for the query phase."""
     def __init__(self, data, queries, dataset_truth, lit, build_s, insert_s,
-                 index_s, split, post_index, metric):
+                 index_s, split, post_index, metric, qlit=None):
         self.data = data
         self.queries = queries
         self.dataset_truth = dataset_truth
         self.lit = lit
+        # Query point -> SQL literal; differs from lit when the rows are boxes.
+        self.qlit = qlit or lit
         self.build_s = build_s
         self.insert_s = insert_s
         self.index_s = index_s
@@ -843,6 +1033,16 @@ def resolve_profile(args):
     so the returned prof/metric can be reused for the query phase."""
     prof = PROFILES[args.profile]
     set_client(prof.get("client", "mysql"))
+    if is_box_dataset(getattr(args, "dataset", None)):
+        # Box rows: the profile's "box" entry overrides how rows are stored
+        # (and, for some, queried); queries stay points in the profile's own
+        # encoding.
+        if "box" not in prof:
+            print(f"ERROR: --dataset {args.dataset} holds boxes; profile "
+                  f"'{args.profile}' stores only points.", file=sys.stderr)
+            raise SystemExit(2)
+        prof = {**prof, "query_vec_encode": prof.get("vec_encode"),
+                "query_vec_literal": prof["vec_literal"], **prof["box"]}
     if args.metric not in prof["metrics"]:
         print(f"ERROR: profile '{args.profile}' does not support metric "
               f"'{args.metric}'. Supported: {', '.join(prof['metrics'])}.", file=sys.stderr)
@@ -871,7 +1071,13 @@ def build_index(args, prof, metric):
     # Data source: a real ann-benchmarks dataset (precomputed ground truth) or
     # synthetic random vectors (ground truth computed in numpy below).
     dataset_truth = None
-    if args.dataset:
+    if args.dataset in REAL_DATASETS:
+        if not args.queries:
+            args.queries = 1000
+        data, queries, args.dim = load_real_dataset(
+            args.dataset, args.n, args.queries, args.seed)
+        args.n = data.shape[0]
+    elif args.dataset:
         train, test, neighbors, gt_dist, native_metric = load_ann_dataset(args.dataset)
         if args.metric != native_metric:
             print(f"NOTE: --dataset {args.dataset} is a {native_metric} dataset; "
@@ -1060,6 +1266,10 @@ CREATE DATABASE {MYSQL_SCHEMA}; USE {MYSQL_SCHEMA};
     # error -- the rows land empty and the run looks like a recall collapse
     # rather than an encoding bug.
     lit = make_lit(prof["vec_literal"], prof.get("vec_encode"), args.dim)
+    # Query literals: points, also when the rows are boxes.
+    qlit = make_lit(prof.get("query_vec_literal", prof["vec_literal"]),
+                    prof.get("query_vec_encode", prof.get("vec_encode")),
+                    args.dim)
 
     # --- build: INSERT all rows (timed). ef_search is query-time, so a sweep
     # re-queries this same graph without rebuilding.
@@ -1153,4 +1363,4 @@ CREATE DATABASE {MYSQL_SCHEMA}; USE {MYSQL_SCHEMA};
     split = (f" [insert={insert_s:.2f} index={index_s:.2f}]" if post_index else "")
 
     return BuildResult(data, queries, dataset_truth, lit, build_s, insert_s,
-                       index_s, split, post_index, metric)
+                       index_s, split, post_index, metric, qlit)

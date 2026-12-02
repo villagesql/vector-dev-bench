@@ -20,11 +20,13 @@ def main():
     ap.add_argument("--profile", choices=core.PROFILES, default="vsql_vector")
     ap.add_argument("--metric", choices=list(core.GROUND_TRUTH), default="l2",
                     help="distance metric; must be supported by the profile")
-    ap.add_argument("--dataset", choices=list(core.ANN_DATASETS), default=None,
-                    help="use a real ann-benchmarks dataset (HDF5, precomputed "
-                         "ground truth) instead of synthetic random vectors. "
-                         "Sets dim + metric from the data; --n then caps how much "
-                         "of it to use (0/unset = all).")
+    ap.add_argument("--dataset", choices=core.ALL_DATASETS, default=None,
+                    help="use a real dataset instead of synthetic random "
+                         "vectors: an ann-benchmarks HDF5 (sets dim + metric) or "
+                         "a low-dimensional set (geonames-cities500, "
+                         "osm-buildings-sf, corel-colormoments: sets dim; 1000 "
+                         "rows are held out as queries). --n caps how much of "
+                         "it to use (0/unset = all).")
     ap.add_argument("--dim", type=int, default=16)
     ap.add_argument("--n", type=int, default=None,
                     help="rows in the table (synthetic default 2000; with "
