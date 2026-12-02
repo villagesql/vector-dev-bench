@@ -26,10 +26,12 @@ profiles, connections, dataset loading, and the shared build path):
 | `recall_bench.py` | recall@k + QPS + per-query latency across an ef_search sweep (the original; exits non-zero below a recall threshold, so it doubles as a gate). Also `--emit-queries` (dump the validated KNN SQL for a native driver) and `--dry-run` (transport floor). |
 | `build_bench.py` | index build time + row-count; `--build-threads N` drives a **client-side parallel build** (N connections inserting into the same index concurrently). |
 | `rw_bench.py` | **read-under-write**: N reader threads run KNN while M writer threads insert into the same index; reports per-second read QPS over time (read-alone → dip → recover), write rows/s, and read-latency p50/p95/p99 per phase. |
+| `text_bench.py` | **full-text search** on a BEIR collection: ranking quality (nDCG@10, recall@k against the relevance judgments), build time, and single-client QPS and p50/p99 latency. Profiles `vsql_textsearch` (bm25 index) and `mysql_fts` (built-in FULLTEXT) run on the same server. |
 
-All three build the index first (via `harness_core.build_index`), then do their
-own thing. They share the same `--profile`/`--metric`/`--dim`/`--n`/`--M`/
-`--ef-construction`/`--dataset`/`--socket`/`--mysql` flags.
+The three vector tools build the index first (via `harness_core.build_index`),
+then do their own thing. They share the same `--profile`/`--metric`/`--dim`/
+`--n`/`--M`/`--ef-construction`/`--dataset`/`--socket`/`--mysql` flags.
+`text_bench.py` has its own build path and flags (`--help`).
 
 ## Supported engines (profiles)
 

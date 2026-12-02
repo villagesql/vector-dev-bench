@@ -2,6 +2,7 @@
 .run/
 .run-maria/
 .run-pg/
+.run-*/
 
 # Python env
 .venv/
