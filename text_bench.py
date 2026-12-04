@@ -53,8 +53,24 @@ Profiles (TEXT_PROFILES) declare each engine's SQL surface:
                              with the id (--rank-by distance, the default),
                              or numbered in the order the search returned it
                              (--rank-by scan), which relies on the derived
-                             table keeping that order
+                             table keeping that order. --rank-by score ranks
+                             the bm25 list by bm25_score(id, query), which
+                             returns the score the scan recorded instead of
+                             recomputing it (vsql_textsearch with bm25_score)
                      all     the three in turn, on the same table (default)
+  pgvector_hybrid  the same searches on PostgreSQL (start_postgres.sh, pass
+                   psql as --mysql): a text column with a generated tsvector
+                   (english configuration, GIN index) and a vector column
+                   (pgvector HNSW, cosine). --mode text ranks the documents
+                   that share a term with the query by ts_rank; PostgreSQL has
+                   no bm25. pgvector's HNSW scan returns at most
+                   hnsw.ef_search rows, so each search sets it to
+                   max(LIMIT, --ef-search), the candidates vsql_vector
+                   searches. Needs psycopg (pip install -r requirements.txt).
+  pgtextsearch_hybrid  as pgvector_hybrid, with a pg_textsearch bm25 index
+                   (english configuration, --k1, --b) in place of the
+                   tsvector: --mode text is ORDER BY body <@> query LIMIT k.
+                   Start PostgreSQL with PG_EXTENSION="vector pg_textsearch".
 
 The engines analyze text differently (stemming, stop words, minimum token
 length), and their ranking functions differ; the run reports the settings that
@@ -88,6 +104,36 @@ HF_FILE_URL = "https://huggingface.co/datasets/{repo}/resolve/main/{path}"
 # The longest DOC(n) vsql_textsearch accepts, in bytes.
 DOC_MAX_BYTES = 12000
 
+# PostgreSQL: the query text as a tsquery matching any of its terms.
+_TSQ = ("(SELECT string_agg(quote_literal(l), ' | ')::tsquery "
+        "FROM unnest(tsvector_to_array(to_tsvector('english', %s))) l)")
+
+def _pg_hybrid(vec_d, text_d, text_where=""):
+    """The hybrid queries for PostgreSQL, given the vector and text distance
+    expressions (each takes one %s) and an optional text filter."""
+    by_distance = (
+        "WITH v AS ("
+        "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+        f"    SELECT id, {vec_d} AS d FROM t ORDER BY {vec_d} LIMIT %s) x),"
+        " b AS ("
+        "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+        f"    SELECT id, {text_d} AS d FROM t {text_where} ORDER BY {text_d} LIMIT %s) y)"
+        " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+        " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s")
+    by_scan = (
+        "WITH v AS ("
+        "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+        f"    SELECT id FROM t ORDER BY {vec_d} LIMIT %s) x),"
+        " b AS ("
+        "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+        f"    SELECT id FROM t {text_where} ORDER BY {text_d} LIMIT %s) y)"
+        " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+        " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s")
+    return by_distance, by_scan
+
+
+_PGTS_HYBRID, _PGTS_HYBRID_SCAN = _pg_hybrid("emb <=> %s::vector", "body <@> %s")
+
 TEXT_PROFILES = {
     "vsql_textsearch": {
         "extension": "vsql_textsearch",
@@ -114,6 +160,32 @@ TEXT_PROFILES = {
         "query_args": 2,
         "config_vars": ["innodb_ft_min_token_size", "innodb_ft_max_token_size",
                         "innodb_ft_enable_stopword", "ngram_token_size"],
+    },
+    # PostgreSQL text search alone (start_postgres.sh with
+    # PG_EXTENSION="vector pg_textsearch"; pass psql as --mysql).
+    "pg_textsearch": {
+        "client": "psql",
+        "table_ddl": "CREATE TABLE t (id int PRIMARY KEY, body text NOT NULL)",
+        "index_ddl": ("CREATE INDEX t_bm25 ON t USING bm25 (body) "
+                      "WITH (text_config = 'english', k1 = {k1}, b = {b})"),
+        "index_mode": "incremental",
+        "query_sql": "SELECT id FROM t ORDER BY body <@> %s LIMIT %s",
+        "query_args": 1,
+        "config_vars": [],
+        "session_sql": ["SET enable_seqscan = off"],
+    },
+    "pg_fts": {
+        "client": "psql",
+        "table_ddl": ("CREATE TABLE t (id int PRIMARY KEY, body text NOT NULL, "
+                      "tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)"),
+        "index_ddl": "CREATE INDEX t_tsv ON t USING gin (tsv)",
+        "index_mode": "incremental",
+        "query_sql": ("WITH q AS (SELECT " + _TSQ + " AS q) "
+                      "SELECT id FROM t, q WHERE tsv @@ q.q "
+                      "ORDER BY ts_rank(tsv, q.q) DESC, id LIMIT %s"),
+        "query_args": 1,
+        "config_vars": [],
+        "session_sql": ["SET enable_seqscan = off"],
     },
     "vsql_hybrid": {
         "extension": "vsql_textsearch vsql_vector",
@@ -149,6 +221,19 @@ TEXT_PROFILES = {
                        " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
                        ("vec", "vec", "cand", "text", "text", "cand", "rrf", "limit")),
         },
+        # hybrid with --rank-by score: the bm25 list is ranked by the score
+        # its scan recorded for each row, looked up by primary key.
+        "hybrid_by_score": ("WITH v AS ("
+                            "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+                            "    SELECT id, COSINE_DISTANCE(emb, %s) AS d FROM t"
+                            "    ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                            " b AS ("
+                            "  SELECT id, ROW_NUMBER() OVER (ORDER BY s DESC, id) AS r FROM ("
+                            "    SELECT id, bm25_score(id, %s) AS s FROM t"
+                            "    ORDER BY bm25_distance(body, %s) LIMIT %s) y)"
+                            " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+                            " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
+                            ("vec", "vec", "cand", "text", "text", "cand", "rrf", "limit")),
         # hybrid with --rank-by scan: each list is numbered in the order its
         # search returned it, without selecting the distance. SQL does not
         # promise that a derived table keeps that order.
@@ -162,8 +247,87 @@ TEXT_PROFILES = {
                            " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
                            ("vec", "cand", "text", "cand", "rrf", "limit")),
         "config_vars": [],
+        "ef_var": "vsql_vector.ef_search",
+    },
+    "pgvector_hybrid": {
+        "client": "psql",
+        "needs_embeddings": True,
+        "table_ddl": ("CREATE TABLE t (id int PRIMARY KEY, body text NOT NULL, "
+                      "tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', body)) STORED, "
+                      "emb vector({dim}) NOT NULL)"),
+        "index_ddl": ("CREATE INDEX t_tsv ON t USING gin (tsv); "
+                      "CREATE INDEX t_emb ON t USING hnsw (emb vector_cosine_ops) "
+                      "WITH (m = {M}, ef_construction = {efc})"),
+        "index_mode": "incremental",
+        "incremental_only": True,
+        # The query text as a tsquery that matches any of its terms.
+        "modes": {
+            "text": ("WITH q AS (SELECT " + _TSQ + " AS q) "
+                     "SELECT id FROM t, q WHERE tsv @@ q.q "
+                     "ORDER BY ts_rank(tsv, q.q) DESC, id LIMIT %s",
+                     ("text", "limit")),
+            "vector": ("SELECT id FROM t ORDER BY emb <=> %s::vector LIMIT %s",
+                       ("vec", "limit")),
+            "hybrid": ("WITH q AS (SELECT " + _TSQ + " AS q),"
+                       " v AS ("
+                       "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+                       "    SELECT id, emb <=> %s::vector AS d FROM t"
+                       "    ORDER BY emb <=> %s::vector LIMIT %s) x),"
+                       " b AS ("
+                       "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+                       "    SELECT id, -ts_rank(tsv, q.q) AS d FROM t, q"
+                       "    WHERE tsv @@ q.q ORDER BY d LIMIT %s) y)"
+                       " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+                       " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
+                       ("text", "vec", "vec", "cand", "cand", "rrf", "limit")),
+        },
+        "hybrid_by_scan": ("WITH q AS (SELECT " + _TSQ + " AS q),"
+                           " v AS ("
+                           "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+                           "    SELECT id FROM t ORDER BY emb <=> %s::vector LIMIT %s) x),"
+                           " b AS ("
+                           "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+                           "    SELECT id FROM t, q WHERE tsv @@ q.q"
+                           "    ORDER BY ts_rank(tsv, q.q) DESC LIMIT %s) y)"
+                           " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+                           " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
+                           ("text", "vec", "cand", "cand", "rrf", "limit")),
+        "config_vars": [],
+        "ef_var": "hnsw.ef_search",
+        # The HNSW scan returns at most ef_search rows.
+        "ef_is_cap": True,
+        # On a small table the planner prefers a sequential scan (exact
+        # vector search, no GIN index); this measures the index paths.
+        "session_sql": ["SET enable_seqscan = off"],
+    },
+    "pgtextsearch_hybrid": {
+        "client": "psql",
+        "needs_embeddings": True,
+        "table_ddl": ("CREATE TABLE t (id int PRIMARY KEY, body text NOT NULL, "
+                      "emb vector({dim}) NOT NULL)"),
+        "index_ddl": ("CREATE INDEX t_bm25 ON t USING bm25 (body) "
+                      "WITH (text_config = 'english', k1 = {k1}, b = {b}); "
+                      "CREATE INDEX t_emb ON t USING hnsw (emb vector_cosine_ops) "
+                      "WITH (m = {M}, ef_construction = {efc})"),
+        "index_mode": "incremental",
+        "incremental_only": True,
+        "modes": {
+            "text": ("SELECT id FROM t ORDER BY body <@> %s LIMIT %s",
+                     ("text", "limit")),
+            "vector": ("SELECT id FROM t ORDER BY emb <=> %s::vector LIMIT %s",
+                       ("vec", "limit")),
+            "hybrid": (_PGTS_HYBRID,
+                       ("vec", "vec", "cand", "text", "text", "cand", "rrf", "limit")),
+        },
+        "hybrid_by_scan": (_PGTS_HYBRID_SCAN,
+                           ("vec", "cand", "text", "cand", "rrf", "limit")),
+        "config_vars": [],
+        "ef_var": "hnsw.ef_search",
+        "ef_is_cap": True,
+        "session_sql": ["SET enable_seqscan = off"],
     },
 }
+
 
 
 def load_beir(name):
@@ -323,16 +487,20 @@ def main():
     ap.add_argument("--embeddings", choices=["none", "cohere-v3"], default="none",
                     help="load the collection with precomputed vectors "
                          "(required by vsql_hybrid)")
-    ap.add_argument("--mode", choices=["bm25", "vector", "hybrid", "all"], default="all",
-                    help="vsql_hybrid: which search to run (default all three)")
+    ap.add_argument("--mode", choices=["bm25", "text", "vector", "hybrid", "all"], default="all",
+                    help="hybrid profiles: which search to run (default all "
+                         "three; bm25 for vsql_hybrid, text for pgvector_hybrid)")
     ap.add_argument("--k", type=int, default=100,
                     help="results per query; ndcg uses the first 10, recall all k")
     ap.add_argument("--candidates", type=int, default=100,
                     help="hybrid: results taken from each search before fusion")
-    ap.add_argument("--rank-by", choices=["distance", "scan"], default="distance",
-                    help="hybrid: rank each list by its selected distance, or by "
-                         "the order the search returned it (relies on the derived "
-                         "table keeping scan order)")
+    ap.add_argument("--rank-by", choices=["distance", "score", "scan"],
+                    default="distance",
+                    help="hybrid: rank each list by its selected distance; by a "
+                         "score-by-key function where the profile has one "
+                         "(vsql_hybrid: bm25_score); or by the order the search "
+                         "returned it (relies on the derived table keeping scan "
+                         "order)")
     ap.add_argument("--rrf-k", type=int, default=60,
                     help="hybrid: the reciprocal rank fusion constant")
     ap.add_argument("--M", type=int, default=16, help="HNSW M (vsql_hybrid)")
@@ -380,9 +548,17 @@ def main():
               file=sys.stderr)
         raise SystemExit(2)
     if args.ef_search is not None and "modes" not in prof:
-        print("ERROR: --ef-search needs profile vsql_hybrid.", file=sys.stderr)
+        print("ERROR: --ef-search needs a hybrid profile.", file=sys.stderr)
+        raise SystemExit(2)
+    if args.rank_by == "score" and "hybrid_by_score" not in prof:
+        print(f"ERROR: profile '{args.profile}' has no --rank-by score.",
+              file=sys.stderr)
         raise SystemExit(2)
     if "modes" in prof:
+        if args.mode != "all" and args.mode not in prof["modes"]:
+            print(f"ERROR: profile '{args.profile}' has modes "
+                  f"{', '.join(prof['modes'])}.", file=sys.stderr)
+            raise SystemExit(2)
         modes = list(prof["modes"]) if args.mode == "all" else [args.mode]
         if "hybrid" in modes and args.candidates < args.k:
             print(f"WARNING: --candidates {args.candidates} is below --k {args.k}: "
@@ -391,7 +567,7 @@ def main():
     elif args.mode in ("all", "bm25"):
         modes = [None]
     else:
-        print(f"ERROR: --mode {args.mode} needs profile vsql_hybrid.", file=sys.stderr)
+        print(f"ERROR: --mode {args.mode} needs a hybrid profile.", file=sys.stderr)
         raise SystemExit(2)
 
     doc_vecs = query_vecs = None
@@ -427,6 +603,10 @@ def main():
     print(f"documents cut to {args.doc_bytes} bytes: {cut}")
     if prof.get("doc_column"):
         print(f"analyzer={args.analyzer} k1={args.k1} b={args.b}")
+    if args.profile in ("pgvector_hybrid", "pg_fts"):
+        print("text search: to_tsvector('english'), ranked by ts_rank")
+    elif args.profile in ("pgtextsearch_hybrid", "pg_textsearch"):
+        print(f"text search: pg_textsearch bm25, english, k1={args.k1} b={args.b}")
     if "modes" in prof:
         print(f"M={args.M} ef_construction={args.ef_construction} "
               f"candidates={args.candidates} rrf_k={args.rrf_k} "
@@ -439,7 +619,28 @@ def main():
                                  want_rows=True):
             print("  " + line.replace("\t", " = "))
 
-    import pymysql
+    pg = core.CLIENT == "psql"
+    if pg:
+        try:
+            import psycopg
+        except ImportError:
+            raise SystemExit("profile '%s' needs psycopg "
+                             "(pip install -r requirements.txt)" % args.profile)
+        kind, host, port = core._parse_conn(args.socket)
+        conninfo = (dict(host=host, port=port, user="bench", dbname="bench")
+                    if kind == "tcp" else dict(host=host, dbname="bench"))
+        DbError = psycopg.Error
+
+        def connect():
+            return psycopg.connect(**conninfo, autocommit=True,
+                                   cursor_factory=psycopg.ClientCursor)
+
+        def quote(v):
+            # standard_conforming_strings is on; text cannot hold NUL.
+            return "'" + v.replace("\x00", "").replace("'", "''") + "'"
+    else:
+        import pymysql
+        DbError = pymysql.MySQLError
 
     if not args.query_only:
         tmpl = {
@@ -447,6 +648,8 @@ def main():
             "dim": dim,
             "M": args.M,
             "efc": args.ef_construction,
+            "k1": args.k1,
+            "b": args.b,
             "options": ", ".join(
                 f"{k} = {v.format(analyzer=args.analyzer, k1=args.k1, b=args.b)}"
                 for k, v in prof.get("options", {}).items()),
@@ -454,40 +657,53 @@ def main():
         index_ddl = prof.get("index_ddl")
         if index_ddl:
             index_ddl = index_ddl.format(**tmpl)
-        core.run_sql(args.mysql, args.socket,
-                     f"DROP DATABASE IF EXISTS {core.MYSQL_SCHEMA}; "
-                     f"CREATE DATABASE {core.MYSQL_SCHEMA}; USE {core.MYSQL_SCHEMA};")
-        core._mysql_conn(args.socket).select_db(core.MYSQL_SCHEMA)
+        if pg:
+            lconn = connect()
+            run = lconn.execute
+            quote_v = quote
+            run("DROP TABLE IF EXISTS t")
+        else:
+            core.run_sql(args.mysql, args.socket,
+                         f"DROP DATABASE IF EXISTS {core.MYSQL_SCHEMA}; "
+                         f"CREATE DATABASE {core.MYSQL_SCHEMA}; USE {core.MYSQL_SCHEMA};")
+            core._mysql_conn(args.socket).select_db(core.MYSQL_SCHEMA)
+            run = lambda sql: core.run_sql(args.mysql, args.socket, sql)
+            quote_v = core._mysql_conn(args.socket).escape
         table_ddl = prof["table_ddl"].format(**tmpl)
-        core.run_sql(args.mysql, args.socket, table_ddl + ";")
+        run(table_ddl + ";")
         if index_mode == "incremental" and index_ddl:
-            core.run_sql(args.mysql, args.socket, index_ddl + ";")
+            run(index_ddl + ";")
 
         # Each statement is built just before it runs, so the whole load is
         # never held in memory; only the server's work is timed.
-        conn = core._mysql_conn(args.socket)
+        cols = "(id, body, emb)" if dim else "(id, body)"
 
         def row(i):
             if dim:
-                return (f"({i}, {conn.escape(bodies[i])}, "
-                        f"{conn.escape(core.vec_lit(doc_vecs[i]))})")
-            return f"({i}, {conn.escape(bodies[i])})"
+                return (f"({i}, {quote_v(bodies[i])}, "
+                        f"{quote_v(core.vec_lit(doc_vecs[i]))})")
+            return f"({i}, {quote_v(bodies[i])})"
 
         insert_s = 0.0
         for start in range(0, len(bodies), args.insert_batch):
             rows = ",".join(row(i) for i in
                             range(start, min(start + args.insert_batch, len(bodies))))
-            stmt = f"INSERT INTO t VALUES {rows};"
+            stmt = f"INSERT INTO t {cols} VALUES {rows};"
             t0 = time.time()
-            core.run_sql(args.mysql, args.socket, stmt)
+            run(stmt)
             insert_s += time.time() - t0
         index_s = 0.0
         if index_mode == "post" and index_ddl:
             t0 = time.time()
-            core.run_sql(args.mysql, args.socket, index_ddl + ";")
+            run(index_ddl + ";")
             index_s = time.time() - t0
         print(f"build_time_s={insert_s + index_s:.2f} "
               f"[insert={insert_s:.2f} index={index_s:.2f}]")
+        if pg:
+            # Statistics for the planner, as after any bulk load.
+            t0 = time.time()
+            run("ANALYZE t")
+            print(f"analyze_s={time.time() - t0:.2f}")
     if args.build_only:
         return
 
@@ -524,15 +740,23 @@ def main():
     # One connection, the schema selected at connect; one parameterized query
     # per search (the client inlines the parameters, so each is a plain SQL
     # statement with literals).
-    qconn = core._new_mysql_conn(args.socket, database=core.MYSQL_SCHEMA)
+    qconn = connect() if pg else core._new_mysql_conn(args.socket,
+                                                      database=core.MYSQL_SCHEMA)
     cur = qconn.cursor()
-    if args.ef_search is not None:
-        cur.execute(f"SET SESSION vsql_vector.ef_search = {int(args.ef_search)}")
+    for stmt in prof.get("session_sql", []):
+        cur.execute(stmt)
+        print(f"session: {stmt}")
+    ef_var = prof.get("ef_var")
     ef_search = None
-    if "modes" in prof:
-        cur.execute("SELECT @@SESSION.vsql_vector.ef_search")
+    if ef_var:
+        if pg:
+            # pgvector defines hnsw.ef_search when its library loads.
+            cur.execute("SELECT '[1]'::vector")
+        if args.ef_search is not None:
+            cur.execute(f"SET {'' if pg else 'SESSION '}{ef_var} = {int(args.ef_search)}")
+        cur.execute(f"SHOW {ef_var}" if pg else f"SELECT @@SESSION.{ef_var}")
         ef_search = int(cur.fetchone()[0])
-        print(f"vsql_vector.ef_search={ef_search}")
+        print(f"{ef_var}={ef_search}")
 
     qlits = {q: core.vec_lit(query_vecs[q]) for q in qids} if query_vecs else {}
 
@@ -542,16 +766,19 @@ def main():
             make = lambda qid: (queries[qid],) * prof["query_args"] + (args.k + 1,)
         else:
             sql, names = prof["modes"][mode]
-            if mode == "hybrid" and args.rank_by == "scan":
-                sql, names = prof["hybrid_by_scan"]
+            if mode == "hybrid" and args.rank_by != "distance":
+                sql, names = prof[f"hybrid_by_{args.rank_by}"]
             # One more than k, so k remain when the query's own document is
             # dropped.
             def make(qid, names=names):
                 vals = {"text": queries[qid], "vec": qlits.get(qid), "cand": args.candidates,
                         "rrf": args.rrf_k, "limit": args.k + 1}
                 return tuple(vals[n] for n in names)
-            # vsql_vector searches max(LIMIT, ef_search) candidates.
+            # vsql_vector searches max(LIMIT, ef_search) candidates. pgvector
+            # returns at most ef_search rows, so it is set to the same value.
             vec_limit = {"vector": args.k + 1, "hybrid": args.candidates}.get(mode)
+            if vec_limit and prof.get("ef_is_cap"):
+                cur.execute(f"SET {ef_var} = {max(vec_limit, ef_search)}")
             print(f"--- mode={mode}" + (
                 f" (hnsw candidates searched: {max(vec_limit, ef_search)})"
                 if vec_limit else ""))
@@ -562,7 +789,8 @@ def main():
 
         # The plan of the first query, to show which index serves the search.
         if qids:
-            cur.execute("EXPLAIN FORMAT=TREE " + sql, make(qids[0]))
+            cur.execute(("EXPLAIN " if pg else "EXPLAIN FORMAT=TREE ") + sql,
+                        make(qids[0]))
             print("plan of the first query:")
             for r in cur.fetchall():
                 for line in str(r[0]).splitlines():
@@ -576,7 +804,7 @@ def main():
             for qid in qids:
                 try:
                     search(qid)
-                except pymysql.MySQLError:
+                except DbError:
                     pass
 
         results, latencies = {}, []
@@ -584,7 +812,7 @@ def main():
             t0 = time.perf_counter()
             try:
                 ranked = search(qid)
-            except pymysql.MySQLError as e:
+            except DbError as e:
                 errors[qid] = str(e)
                 ranked = []
             latencies.append(time.perf_counter() - t0)
