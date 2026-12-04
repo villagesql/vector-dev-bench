@@ -4,3 +4,4 @@
 numpy>=1.21
 pymysql>=1.0
 h5py>=3.6
+pyarrow>=12  # text_bench.py --embeddings cohere-v3

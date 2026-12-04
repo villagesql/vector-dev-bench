@@ -2,7 +2,7 @@
 # Copyright (c) 2026 VillageSQL Contributors
 # SPDX-License-Identifier: Apache-2.0
 """
-text_bench.py: full-text search, ranking quality against relevance
+text_bench.py: full-text and hybrid search, ranking quality against relevance
 judgments, build time, and query QPS/latency, for engines on the same
 mysql-family server (VillageSQL, MySQL, MariaDB).
 
@@ -25,6 +25,14 @@ default the most vsql_textsearch's DOC type holds), so the engines see the
 same words. The plan of the first query is printed (EXPLAIN FORMAT=TREE), so
 the output shows which index served it.
 
+With --embeddings cohere-v3 the collection comes from Cohere's BEIR release
+(huggingface.co/datasets/CohereLabs/beir-embed-english-v3), downloaded once to
+.datasets/beir-cohere-v3/<name>/: the same documents, queries and judgments,
+with an embed-english-v3 vector (1024 dimensions) for every document and
+query. No embedding is computed here. The run also prints the ndcg@10 and
+recall@k of exact cosine search over those vectors, computed client-side, as
+the reference for the vector and hybrid modes.
+
 Profiles (TEXT_PROFILES) declare each engine's SQL surface:
 
   vsql_textsearch  VillageSQL DOC column + vsql_textsearch bm25 index (start
@@ -32,12 +40,28 @@ Profiles (TEXT_PROFILES) declare each engine's SQL surface:
                    exist before the rows (incremental only).
   mysql_fts        the built-in InnoDB FULLTEXT index, natural language mode,
                    ordered by relevance. Built after the load by default.
+  vsql_hybrid      one VillageSQL table with a DOC column (bm25 index) and an
+                   SVECTOR column (HNSW index, cosine); needs --embeddings and
+                   EXTENSIONS="vsql_textsearch vsql_vector". Both indexes exist
+                   before the rows (incremental only). --mode picks the search:
+                     bm25    ORDER BY bm25_distance(...) LIMIT k
+                     vector  ORDER BY COSINE_DISTANCE(...) LIMIT k
+                     hybrid  the top --candidates of each, fused with
+                             reciprocal rank fusion: a document scores
+                             sum(1 / (--rrf-k + rank)) over the lists it is in.
+                             Each list is ranked by its distance, selected
+                             with the id (--rank-by distance, the default),
+                             or numbered in the order the search returned it
+                             (--rank-by scan), which relies on the derived
+                             table keeping that order
+                     all     the three in turn, on the same table (default)
 
 The engines analyze text differently (stemming, stop words, minimum token
 length), and their ranking functions differ; the run reports the settings that
 decide them.
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -55,12 +79,19 @@ BEIR_DIR = os.path.join(core.DATASET_DIR, "beir")
 BEIR_DATASETS = ["scifact", "nfcorpus", "fiqa", "arguana", "scidocs",
                  "trec-covid", "quora"]
 
+# Cohere's BEIR release with precomputed embeddings (--embeddings cohere-v3).
+COHERE_REPO = "CohereLabs/beir-embed-english-v3"
+COHERE_DIR = os.path.join(core.DATASET_DIR, "beir-cohere-v3")
+HF_API_URL = "https://huggingface.co/api/datasets/{repo}"
+HF_FILE_URL = "https://huggingface.co/datasets/{repo}/resolve/main/{path}"
+
 # The longest DOC(n) vsql_textsearch accepts, in bytes.
 DOC_MAX_BYTES = 12000
 
 TEXT_PROFILES = {
     "vsql_textsearch": {
         "extension": "vsql_textsearch",
+        "doc_column": True,
         # k1 and b are quoted: the WITH clause keeps them as strings.
         "table_ddl": ("CREATE TABLE t (id INT PRIMARY KEY, body DOC({doc_bytes}) NOT NULL, "
                       "INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25) "
@@ -83,6 +114,54 @@ TEXT_PROFILES = {
         "query_args": 2,
         "config_vars": ["innodb_ft_min_token_size", "innodb_ft_max_token_size",
                         "innodb_ft_enable_stopword", "ngram_token_size"],
+    },
+    "vsql_hybrid": {
+        "extension": "vsql_textsearch vsql_vector",
+        "doc_column": True,
+        "needs_embeddings": True,
+        "table_ddl": ("CREATE TABLE t (id INT PRIMARY KEY, body DOC({doc_bytes}) NOT NULL, "
+                      "emb SVECTOR({dim}) NOT NULL, "
+                      "INDEX idx (body) USING EXTENDED(vsql_textsearch.bm25) "
+                      "WITH ({options}))"),
+        "options": {"analyzer": "'{analyzer}'", "k1": "'{k1}'", "b": "'{b}'"},
+        # Created after CREATE TABLE and before the rows, as the vector tools do.
+        "index_ddl": ("CREATE INDEX idx_v ON t (emb hnsw_cosine) USING EXTENDED(hnsw) "
+                      "WITH (M = {M}, ef_construction = {efc})"),
+        "index_mode": "incremental",
+        "incremental_only": True,
+        # Per mode: the SQL and the parameters it takes, from the query text
+        # (text), the query vector literal (vec), --candidates (cand),
+        # --rrf-k (rrf) and the result count (limit).
+        "modes": {
+            "bm25": ("SELECT id FROM t ORDER BY bm25_distance(body, %s) LIMIT %s",
+                     ("text", "limit")),
+            "vector": ("SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s",
+                       ("vec", "limit")),
+            "hybrid": ("WITH v AS ("
+                       "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+                       "    SELECT id, COSINE_DISTANCE(emb, %s) AS d FROM t"
+                       "    ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                       " b AS ("
+                       "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
+                       "    SELECT id, bm25_distance(body, %s) AS d FROM t"
+                       "    ORDER BY bm25_distance(body, %s) LIMIT %s) y)"
+                       " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+                       " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
+                       ("vec", "vec", "cand", "text", "text", "cand", "rrf", "limit")),
+        },
+        # hybrid with --rank-by scan: each list is numbered in the order its
+        # search returned it, without selecting the distance. SQL does not
+        # promise that a derived table keeps that order.
+        "hybrid_by_scan": ("WITH v AS ("
+                           "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+                           "    SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                           " b AS ("
+                           "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
+                           "    SELECT id FROM t ORDER BY bm25_distance(body, %s) LIMIT %s) y)"
+                           " SELECT id FROM (SELECT id, r FROM v UNION ALL SELECT id, r FROM b) u"
+                           " GROUP BY id ORDER BY SUM(1.0 / (%s + r)) DESC, id LIMIT %s",
+                           ("vec", "cand", "text", "cand", "rrf", "limit")),
+        "config_vars": [],
     },
 }
 
@@ -132,6 +211,87 @@ def load_beir(name):
     return docs, queries, qrels
 
 
+def load_beir_cohere(name):
+    """As load_beir, from Cohere's BEIR release. Returns (docs, queries, qrels,
+    doc_vecs, query_vecs): doc_vecs a float32 array, one row per document in
+    docs' order, and query_vecs a dict query_id -> float32 vector."""
+    try:
+        import pyarrow.parquet as pq
+    except ImportError:
+        raise SystemExit("--embeddings cohere-v3 needs pyarrow "
+                         "(pip install -r requirements.txt)")
+    import numpy as np
+
+    root = os.path.join(COHERE_DIR, name)
+    done = os.path.join(root, ".complete")
+    if not os.path.exists(done):
+        with urllib.request.urlopen(HF_API_URL.format(repo=COHERE_REPO)) as r:
+            files = [s["rfilename"] for s in json.load(r)["siblings"]]
+        wanted = sorted(f for f in files
+                        if f.startswith(f"{name}/corpus/") and f.endswith(".parquet"))
+        if not wanted:
+            raise SystemExit(f"{COHERE_REPO} has no corpus for '{name}'")
+        for split in (f"{name}/queries/test.parquet", f"{name}/qrels/test.parquet"):
+            if split not in files:
+                raise SystemExit(f"{COHERE_REPO} has no test split for '{name}'")
+            wanted.append(split)
+        for path in wanted:
+            if path.startswith("/") or ".." in path.split("/"):
+                raise SystemExit(f"unsafe path in {COHERE_REPO}: {path}")
+            dest = os.path.join(COHERE_DIR, path)
+            if os.path.exists(dest):
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            url = HF_FILE_URL.format(repo=COHERE_REPO, path=path)
+            print(f"downloading {url} ...", file=sys.stderr)
+            urllib.request.urlretrieve(url, dest + ".part")
+            os.replace(dest + ".part", dest)
+        open(done, "w").close()
+
+    def vectors(table):
+        col = table.column("emb").combine_chunks()
+        return col.flatten().to_numpy().astype(np.float32).reshape(len(col), -1)
+
+    docs, vec_parts = [], []
+    for path in sorted(glob.glob(os.path.join(root, "corpus", "*.parquet"))):
+        t = pq.read_table(path, columns=["_id", "title", "text", "emb"])
+        for did, title, text in zip(t.column("_id").to_pylist(),
+                                    t.column("title").to_pylist(),
+                                    t.column("text").to_pylist()):
+            docs.append((did, f"{title or ''} {text or ''}".strip()))
+        vec_parts.append(vectors(t))
+    doc_vecs = np.concatenate(vec_parts)
+
+    qrels = {}
+    t = pq.read_table(os.path.join(root, "qrels", "test.parquet"))
+    for qid, did, rel in zip(t.column("query_id").to_pylist(),
+                             t.column("corpus_id").to_pylist(),
+                             t.column("score").to_pylist()):
+        if int(rel) > 0:
+            qrels.setdefault(qid, {})[did] = int(rel)
+
+    queries, query_vecs = {}, {}
+    t = pq.read_table(os.path.join(root, "queries", "test.parquet"),
+                      columns=["_id", "text", "emb"])
+    for qid, text, vec in zip(t.column("_id").to_pylist(),
+                              t.column("text").to_pylist(), vectors(t)):
+        if qid in qrels:
+            queries[qid] = text
+            query_vecs[qid] = vec
+    return docs, queries, qrels, doc_vecs, query_vecs
+
+
+def exact_cosine_top(doc_vecs, qvec, n):
+    """Indexes of the n documents nearest to qvec by cosine, nearest first."""
+    import numpy as np
+    # Some numpy builds raise spurious floating-point flags in matmul.
+    with np.errstate(all="ignore"):
+        s = doc_vecs @ (qvec / np.linalg.norm(qvec))
+    n = min(n, len(s))
+    top = np.argpartition(-s, n - 1)[:n]
+    return top[np.argsort(-s[top], kind="stable")]
+
+
 def cut_utf8(text, max_bytes):
     """text cut to at most max_bytes of UTF-8, at a character boundary."""
     b = text.encode("utf-8")
@@ -160,8 +320,29 @@ def main():
     ap.add_argument("--profile", choices=TEXT_PROFILES, default="vsql_textsearch")
     ap.add_argument("--dataset", default="scifact",
                     help=f"BEIR dataset name (e.g. {', '.join(BEIR_DATASETS)})")
+    ap.add_argument("--embeddings", choices=["none", "cohere-v3"], default="none",
+                    help="load the collection with precomputed vectors "
+                         "(required by vsql_hybrid)")
+    ap.add_argument("--mode", choices=["bm25", "vector", "hybrid", "all"], default="all",
+                    help="vsql_hybrid: which search to run (default all three)")
     ap.add_argument("--k", type=int, default=100,
                     help="results per query; ndcg uses the first 10, recall all k")
+    ap.add_argument("--candidates", type=int, default=100,
+                    help="hybrid: results taken from each search before fusion")
+    ap.add_argument("--rank-by", choices=["distance", "scan"], default="distance",
+                    help="hybrid: rank each list by its selected distance, or by "
+                         "the order the search returned it (relies on the derived "
+                         "table keeping scan order)")
+    ap.add_argument("--rrf-k", type=int, default=60,
+                    help="hybrid: the reciprocal rank fusion constant")
+    ap.add_argument("--M", type=int, default=16, help="HNSW M (vsql_hybrid)")
+    ap.add_argument("--ef-construction", type=int, default=64,
+                    help="HNSW ef_construction (vsql_hybrid)")
+    ap.add_argument("--ef-search", type=int, default=None,
+                    help="SET vsql_vector.ef_search for the queries "
+                         "(default: the server's). vsql_vector searches "
+                         "max(LIMIT, ef_search) candidates, so a value below "
+                         "the LIMIT changes nothing")
     ap.add_argument("--analyzer", default="english",
                     help="vsql_textsearch analyzer")
     ap.add_argument("--k1", type=float, default=0.9,
@@ -189,12 +370,35 @@ def main():
     prof = TEXT_PROFILES[args.profile]
     core.set_client(prof.get("client", "mysql"))
     index_mode = args.index_mode or prof["index_mode"]
-    if index_mode != prof["index_mode"] and "index_ddl" not in prof:
+    if index_mode != prof["index_mode"] and ("index_ddl" not in prof
+                                             or prof.get("incremental_only")):
         print(f"ERROR: profile '{args.profile}' supports --index-mode "
               f"{prof['index_mode']} only.", file=sys.stderr)
         raise SystemExit(2)
+    if prof.get("needs_embeddings") and args.embeddings == "none":
+        print(f"ERROR: profile '{args.profile}' needs --embeddings cohere-v3.",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if args.ef_search is not None and "modes" not in prof:
+        print("ERROR: --ef-search needs profile vsql_hybrid.", file=sys.stderr)
+        raise SystemExit(2)
+    if "modes" in prof:
+        modes = list(prof["modes"]) if args.mode == "all" else [args.mode]
+        if "hybrid" in modes and args.candidates < args.k:
+            print(f"WARNING: --candidates {args.candidates} is below --k {args.k}: "
+                  f"hybrid returns at most {2 * args.candidates} results, and "
+                  f"recall@{args.k} counts the missing ones.", file=sys.stderr)
+    elif args.mode in ("all", "bm25"):
+        modes = [None]
+    else:
+        print(f"ERROR: --mode {args.mode} needs profile vsql_hybrid.", file=sys.stderr)
+        raise SystemExit(2)
 
-    docs, queries, qrels = load_beir(args.dataset)
+    doc_vecs = query_vecs = None
+    if args.embeddings == "cohere-v3":
+        docs, queries, qrels, doc_vecs, query_vecs = load_beir_cohere(args.dataset)
+    else:
+        docs, queries, qrels = load_beir(args.dataset)
     qids = list(queries)
     if args.queries > 0:
         qids = qids[:args.queries]
@@ -205,7 +409,7 @@ def main():
         print(f"ERROR: --doc-bytes must be at least 1, got {args.doc_bytes}.",
               file=sys.stderr)
         raise SystemExit(2)
-    if args.profile == "vsql_textsearch" and args.doc_bytes > DOC_MAX_BYTES:
+    if prof.get("doc_column") and args.doc_bytes > DOC_MAX_BYTES:
         print(f"ERROR: vsql_textsearch holds at most {DOC_MAX_BYTES} bytes per "
               f"document; --doc-bytes {args.doc_bytes} is larger.", file=sys.stderr)
         raise SystemExit(2)
@@ -215,12 +419,18 @@ def main():
         cut += was_cut
         bodies.append(text)
     longest = max(len(t.encode("utf-8")) for t in bodies)
+    dim = doc_vecs.shape[1] if doc_vecs is not None else 0
 
     print(f"profile={args.profile} dataset={args.dataset} docs={len(docs)} "
-          f"queries={len(qids)} k={args.k} index_mode={index_mode}")
+          f"queries={len(qids)} k={args.k} index_mode={index_mode} "
+          f"embeddings={args.embeddings}" + (f" dim={dim}" if dim else ""))
     print(f"documents cut to {args.doc_bytes} bytes: {cut}")
-    if args.profile == "vsql_textsearch":
+    if prof.get("doc_column"):
         print(f"analyzer={args.analyzer} k1={args.k1} b={args.b}")
+    if "modes" in prof:
+        print(f"M={args.M} ef_construction={args.ef_construction} "
+              f"candidates={args.candidates} rrf_k={args.rrf_k} "
+              f"rank_by={args.rank_by}")
     core.report_config(args.mysql, args.socket, sum(len(t) for t in bodies))
     if prof["config_vars"]:
         names = ",".join(f"'{v}'" for v in prof["config_vars"])
@@ -234,11 +444,16 @@ def main():
     if not args.query_only:
         tmpl = {
             "doc_bytes": max(1, longest),
+            "dim": dim,
+            "M": args.M,
+            "efc": args.ef_construction,
             "options": ", ".join(
                 f"{k} = {v.format(analyzer=args.analyzer, k1=args.k1, b=args.b)}"
                 for k, v in prof.get("options", {}).items()),
         }
         index_ddl = prof.get("index_ddl")
+        if index_ddl:
+            index_ddl = index_ddl.format(**tmpl)
         core.run_sql(args.mysql, args.socket,
                      f"DROP DATABASE IF EXISTS {core.MYSQL_SCHEMA}; "
                      f"CREATE DATABASE {core.MYSQL_SCHEMA}; USE {core.MYSQL_SCHEMA};")
@@ -248,19 +463,24 @@ def main():
         if index_mode == "incremental" and index_ddl:
             core.run_sql(args.mysql, args.socket, index_ddl + ";")
 
-        # Statements are built before the timed region; only the server's work
-        # is timed.
+        # Each statement is built just before it runs, so the whole load is
+        # never held in memory; only the server's work is timed.
         conn = core._mysql_conn(args.socket)
-        stmts = []
+
+        def row(i):
+            if dim:
+                return (f"({i}, {conn.escape(bodies[i])}, "
+                        f"{conn.escape(core.vec_lit(doc_vecs[i]))})")
+            return f"({i}, {conn.escape(bodies[i])})"
+
+        insert_s = 0.0
         for start in range(0, len(bodies), args.insert_batch):
-            rows = ",".join(
-                f"({i}, {conn.escape(bodies[i])})"
-                for i in range(start, min(start + args.insert_batch, len(bodies))))
-            stmts.append(f"INSERT INTO t VALUES {rows};")
-        t0 = time.time()
-        for s in stmts:
-            core.run_sql(args.mysql, args.socket, s)
-        insert_s = time.time() - t0
+            rows = ",".join(row(i) for i in
+                            range(start, min(start + args.insert_batch, len(bodies))))
+            stmt = f"INSERT INTO t VALUES {rows};"
+            t0 = time.time()
+            core.run_sql(args.mysql, args.socket, stmt)
+            insert_s += time.time() - t0
         index_s = 0.0
         if index_mode == "post" and index_ddl:
             t0 = time.time()
@@ -271,59 +491,106 @@ def main():
     if args.build_only:
         return
 
+    def scored(qid, ranked):
+        return [d for d in ranked if d != qid][:args.k]
+
+    def report(label, results, latencies=None, errors=None):
+        ndcg = statistics.mean(ndcg_at(results[q], qrels[q], 10) for q in qids)
+        recall = statistics.mean(recall_at(results[q], qrels[q], args.k) for q in qids)
+        line = f"{label}ndcg@10={ndcg:.4f} recall@{args.k}={recall:.4f}"
+        if latencies:
+            lat = sorted(latencies)
+            p = lambda f: lat[min(len(lat) - 1, int(f * len(lat)))] * 1000
+            line += (f" qps={len(lat) / sum(lat):.1f} p50_ms={p(0.50):.2f} "
+                     f"p99_ms={p(0.99):.2f}")
+        print(line)
+        if errors is not None:
+            empty = sum(1 for q in qids if not results[q])
+            print(f"queries with no results: {empty}, with errors: {len(errors)}")
+            for qid, msg in list(errors.items())[:5]:
+                print(f"  error on query {qid}: {msg}")
+
+    # The reference for the vector and hybrid modes: exact cosine search over
+    # the same vectors, ranked client-side.
+    if doc_vecs is not None:
+        import numpy as np
+        with np.errstate(all="ignore"):
+            doc_vecs /= np.linalg.norm(doc_vecs, axis=1, keepdims=True)
+        exact = {q: scored(q, [doc_ids[j] for j in
+                               exact_cosine_top(doc_vecs, query_vecs[q], args.k + 1)])
+                 for q in qids}
+        report("exact cosine (client-side): ", exact)
+
     # One connection, the schema selected at connect; one parameterized query
     # per search (the client inlines the parameters, so each is a plain SQL
     # statement with literals).
     qconn = core._new_mysql_conn(args.socket, database=core.MYSQL_SCHEMA)
     cur = qconn.cursor()
+    if args.ef_search is not None:
+        cur.execute(f"SET SESSION vsql_vector.ef_search = {int(args.ef_search)}")
+    ef_search = None
+    if "modes" in prof:
+        cur.execute("SELECT @@SESSION.vsql_vector.ef_search")
+        ef_search = int(cur.fetchone()[0])
+        print(f"vsql_vector.ef_search={ef_search}")
 
-    # One more than k, so k remain when the query's own document is dropped.
-    def search(text):
-        params = (text,) * prof["query_args"] + (args.k + 1,)
-        cur.execute(prof["query_sql"], params)
-        return [doc_ids[r[0]] for r in cur.fetchall()]
+    qlits = {q: core.vec_lit(query_vecs[q]) for q in qids} if query_vecs else {}
 
-    def scored(qid, ranked):
-        return [d for d in ranked if d != qid][:args.k]
+    for mode in modes:
+        if mode is None:
+            sql = prof["query_sql"]
+            make = lambda qid: (queries[qid],) * prof["query_args"] + (args.k + 1,)
+        else:
+            sql, names = prof["modes"][mode]
+            if mode == "hybrid" and args.rank_by == "scan":
+                sql, names = prof["hybrid_by_scan"]
+            # One more than k, so k remain when the query's own document is
+            # dropped.
+            def make(qid, names=names):
+                vals = {"text": queries[qid], "vec": qlits.get(qid), "cand": args.candidates,
+                        "rrf": args.rrf_k, "limit": args.k + 1}
+                return tuple(vals[n] for n in names)
+            # vsql_vector searches max(LIMIT, ef_search) candidates.
+            vec_limit = {"vector": args.k + 1, "hybrid": args.candidates}.get(mode)
+            print(f"--- mode={mode}" + (
+                f" (hnsw candidates searched: {max(vec_limit, ef_search)})"
+                if vec_limit else ""))
 
-    # The plan of the first query, to show which index serves the search.
-    if qids:
-        params = (queries[qids[0]],) * prof["query_args"] + (args.k + 1,)
-        cur.execute("EXPLAIN FORMAT=TREE " + prof["query_sql"], params)
-        print("plan of the first query:")
-        for row in cur.fetchall():
-            for line in str(row[0]).splitlines():
-                print("  " + line)
+        def search(qid):
+            cur.execute(sql, make(qid))
+            return [doc_ids[r[0]] for r in cur.fetchall()]
 
-    errors = {}
-    for _ in range(args.warmup):
+        # The plan of the first query, to show which index serves the search.
+        if qids:
+            cur.execute("EXPLAIN FORMAT=TREE " + sql, make(qids[0]))
+            print("plan of the first query:")
+            for r in cur.fetchall():
+                for line in str(r[0]).splitlines():
+                    # A query vector literal makes a plan line kilobytes long.
+                    if len(line) > 200:
+                        line = line[:200] + " ..."
+                    print("  " + line)
+
+        errors = {}
+        for _ in range(args.warmup):
+            for qid in qids:
+                try:
+                    search(qid)
+                except pymysql.MySQLError:
+                    pass
+
+        results, latencies = {}, []
         for qid in qids:
+            t0 = time.perf_counter()
             try:
-                search(queries[qid])
-            except pymysql.MySQLError:
-                pass
+                ranked = search(qid)
+            except pymysql.MySQLError as e:
+                errors[qid] = str(e)
+                ranked = []
+            latencies.append(time.perf_counter() - t0)
+            results[qid] = scored(qid, ranked)
 
-    results, latencies = {}, []
-    for qid in qids:
-        t0 = time.perf_counter()
-        try:
-            ranked = search(queries[qid])
-        except pymysql.MySQLError as e:
-            errors[qid] = str(e)
-            ranked = []
-        latencies.append(time.perf_counter() - t0)
-        results[qid] = scored(qid, ranked)
-
-    ndcg = statistics.mean(ndcg_at(results[q], qrels[q], 10) for q in qids)
-    recall = statistics.mean(recall_at(results[q], qrels[q], args.k) for q in qids)
-    lat = sorted(latencies)
-    p = lambda f: lat[min(len(lat) - 1, int(f * len(lat)))] * 1000
-    print(f"ndcg@10={ndcg:.4f} recall@{args.k}={recall:.4f} "
-          f"qps={len(lat) / sum(lat):.1f} p50_ms={p(0.50):.2f} p99_ms={p(0.99):.2f}")
-    empty = sum(1 for q in qids if not results[q])
-    print(f"queries with no results: {empty}, with errors: {len(errors)}")
-    for qid, msg in list(errors.items())[:5]:
-        print(f"  error on query {qid}: {msg}")
+        report("" if mode is None else f"{mode}: ", results, latencies, errors)
 
 
 if __name__ == "__main__":

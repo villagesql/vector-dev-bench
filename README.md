@@ -26,7 +26,7 @@ profiles, connections, dataset loading, and the shared build path):
 | `recall_bench.py` | recall@k + QPS + per-query latency across an ef_search sweep (the original; exits non-zero below a recall threshold, so it doubles as a gate). Also `--emit-queries` (dump the validated KNN SQL for a native driver) and `--dry-run` (transport floor). |
 | `build_bench.py` | index build time + row-count; `--build-threads N` drives a **client-side parallel build** (N connections inserting into the same index concurrently). |
 | `rw_bench.py` | **read-under-write**: N reader threads run KNN while M writer threads insert into the same index; reports per-second read QPS over time (read-alone → dip → recover), write rows/s, and read-latency p50/p95/p99 per phase. |
-| `text_bench.py` | **full-text search** on a BEIR collection: ranking quality (nDCG@10, recall@k against the relevance judgments), build time, and single-client QPS and p50/p99 latency. Profiles `vsql_textsearch` (bm25 index) and `mysql_fts` (built-in FULLTEXT) run on the same server. |
+| `text_bench.py` | **full-text and hybrid search** on a BEIR collection: ranking quality (nDCG@10, recall@k against the relevance judgments), build time, and single-client QPS and p50/p99 latency. Profiles `vsql_textsearch` (bm25 index) and `mysql_fts` (built-in FULLTEXT) run on the same server; `vsql_hybrid` puts a bm25 and an HNSW index on one table and runs bm25, vector and hybrid (reciprocal rank fusion) searches, using Cohere's precomputed BEIR embeddings (`--embeddings cohere-v3`). |
 
 The three vector tools build the index first (via `harness_core.build_index`),
 then do their own thing. They share the same `--profile`/`--metric`/`--dim`/
