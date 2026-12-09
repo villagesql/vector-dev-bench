@@ -207,12 +207,12 @@ TEXT_PROFILES = {
         "modes": {
             "bm25": ("SELECT id FROM t ORDER BY bm25_distance(body, %s) LIMIT %s",
                      ("text", "limit")),
-            "vector": ("SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s",
+            "vector": ("SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) LIMIT %s",
                        ("vec", "limit")),
             "hybrid": ("WITH v AS ("
                        "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
-                       "    SELECT id, COSINE_DISTANCE(emb, %s) AS d FROM t"
-                       "    ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                       "    SELECT id, COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) AS d FROM t"
+                       "    ORDER BY COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) LIMIT %s) x),"
                        " b AS ("
                        "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
                        "    SELECT id, bm25_distance(body, %s) AS d FROM t"
@@ -225,8 +225,8 @@ TEXT_PROFILES = {
         # its scan recorded for each row, looked up by primary key.
         "hybrid_by_score": ("WITH v AS ("
                             "  SELECT id, ROW_NUMBER() OVER (ORDER BY d, id) AS r FROM ("
-                            "    SELECT id, COSINE_DISTANCE(emb, %s) AS d FROM t"
-                            "    ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                            "    SELECT id, COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) AS d FROM t"
+                            "    ORDER BY COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) LIMIT %s) x),"
                             " b AS ("
                             "  SELECT id, ROW_NUMBER() OVER (ORDER BY s DESC, id) AS r FROM ("
                             "    SELECT id, bm25_score(id, %s) AS s FROM t"
@@ -239,7 +239,7 @@ TEXT_PROFILES = {
         # promise that a derived table keeps that order.
         "hybrid_by_scan": ("WITH v AS ("
                            "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
-                           "    SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, %s) LIMIT %s) x),"
+                           "    SELECT id FROM t ORDER BY COSINE_DISTANCE(emb, SVECTOR::FROM_STRING(%s)) LIMIT %s) x),"
                            " b AS ("
                            "  SELECT id, ROW_NUMBER() OVER () AS r FROM ("
                            "    SELECT id FROM t ORDER BY bm25_distance(body, %s) LIMIT %s) y)"
@@ -680,8 +680,11 @@ def main():
 
         def row(i):
             if dim:
-                return (f"({i}, {quote_v(bodies[i])}, "
-                        f"{quote_v(core.vec_lit(doc_vecs[i]))})")
+                vec = quote_v(core.vec_lit(doc_vecs[i]))
+                # SVECTOR takes text only through SVECTOR::FROM_STRING().
+                if not pg:
+                    vec = f"SVECTOR::FROM_STRING({vec})"
+                return f"({i}, {quote_v(bodies[i])}, {vec})"
             return f"({i}, {quote_v(bodies[i])})"
 
         insert_s = 0.0

@@ -70,9 +70,9 @@ PROFILES = {
     "vsql_vector": {
         "extension": "vsql_vector",
         "coltype": "SVECTOR({dim})",
-        # SVECTOR accepts a plain string literal (implicit conversion) — no
-        # explicit FROM_STRING needed (matches the extension's own MTR tests).
-        "vec_literal": "'{lit}'",
+        # SVECTOR takes text only through SVECTOR::FROM_STRING(); a plain
+        # string literal is rejected.
+        "vec_literal": "SVECTOR::FROM_STRING('{lit}')",
         # query-time HNSW search breadth, settable via SQL. NOTE: read only via
         # SHOW VARIABLES / not `SELECT @@global.<name>` (that read path crashes
         # for extension-namespaced dotted sysvars — separate server bug).
@@ -87,10 +87,9 @@ PROFILES = {
             "ip":     {"idx_modifier": "hnsw_inner_product", "dist_fn": "INNER_PRODUCT(v, {qlit})", "order": "DESC"},
         },
     },
-    # A/B twin of vsql_vector that ingests each vector as RAW little-endian
-    # float32 BYTES via `_binary X'..'` instead of the '[...]' decimal literal.
-    # svector_from_string treats a value not starting with '[' as raw bytes
-    # (len == 4*dim). Same server/index/query; only the INSERT payload encoding
+    # A/B twin of vsql_vector that sends each vector in SVECTOR's binary form,
+    # its little-endian float32 elements, as a hex literal X'..' instead of the
+    # '[...]' decimal literal. Same server/index/query; only the vector encoding
     # differs. Compare build_s against `vsql_vector` to isolate the ingest
     # (server decimal-parse vs byte-decode) cost. `vec_encode: hex` makes the
     # harness emit the hex of the raw bytes for the {lit} slot.
@@ -98,7 +97,7 @@ PROFILES = {
         "extension": "vsql_vector",
         "coltype": "SVECTOR({dim})",
         "vec_encode": "hex",
-        "vec_literal": "_binary X'{lit}'",
+        "vec_literal": "X'{lit}'",
         "ef_param": {"style": "set", "var": "vsql_vector.ef_search"},
         "index_ddl": ("CREATE INDEX idx_v ON t (v {idx_modifier}) USING EXTENDED(hnsw) "
                       "WITH (M = {M}, ef_construction = {efc})"),
@@ -884,10 +883,9 @@ def make_lit(vec_literal, vec_encode, dim):
     built from plain strings so a spawned worker (e.g. rw_bench's writers) can
     rebuild the exact encoding the initial load used -- see build_index()."""
     if vec_encode == "hex":
+        # The little-endian float32 elements, as hex.
         def _lit_slot(v):
-            a = np.asarray(v, "<f4")
-            header = (0x8000 | a.size).to_bytes(2, "big")
-            return (header + a.tobytes()).hex()
+            return np.asarray(v, "<f4").tobytes().hex()
     elif vec_encode == "point":
         # POINT(x, y) arguments.
         def _lit_slot(v):
@@ -1252,19 +1250,11 @@ CREATE DATABASE {MYSQL_SCHEMA}; USE {MYSQL_SCHEMA};
         _mysql_conn(args.socket).select_db(MYSQL_SCHEMA)
 
     # {lit} is either the decimal inner text ([...] path) or, for a profile that
-    # sets vec_encode=hex, the hex of the binary ingest form (wrapped by
-    # vec_literal as _binary X'..').
+    # sets vec_encode=hex, the hex of the binary form (wrapped by vec_literal as
+    # X'..'). The binary form is the little-endian float32 elements, with no
+    # header:
     #
-    # The binary form is a 2-byte BIG-ENDIAN element count with the high bit
-    # set, then that many little-endian float32 elements:
-    #
-    #     [0x80 | dim_hi][dim_lo][f0 (4B LE)][f1]...[f(dim-1)]
-    #
-    # The tag bit is what tells the server this is binary rather than a decimal
-    # '[...]' literal, which is ASCII and so always starts below 0x80. Without
-    # the header the value is parsed as decimal and fails as a WARNING, not an
-    # error -- the rows land empty and the run looks like a recall collapse
-    # rather than an encoding bug.
+    #     [f0 (4B LE)][f1]...[f(dim-1)]
     lit = make_lit(prof["vec_literal"], prof.get("vec_encode"), args.dim)
     # Query literals: points, also when the rows are boxes.
     qlit = make_lit(prof.get("query_vec_literal", prof["vec_literal"]),
